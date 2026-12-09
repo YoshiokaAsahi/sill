@@ -1,0 +1,96 @@
+name: ja strings (fork only)
+on:
+  push:
+    branches: [ja-ci]
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  strings:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 27
+        uses: ./.github/actions/select-xcode
+      - name: Build the Mac side
+        run: |
+          swift build -c release 2>&1 | tee mac-build.log | grep -E "error|warning: " | head -200; test ${PIPESTATUS[0]} -eq 0
+      - name: Sync the Mac catalog
+        if: always()
+        run: Scripts/sync-strings.sh
+      - name: Make Sill.app (unsigned)
+        if: always()
+        continue-on-error: true
+        run: |
+          SILL_SIGN_IDENTITY=- Scripts/make-app.sh 2>&1 | tail -40 || true
+          find . -name "Sill.app" -maxdepth 4 -print
+          ls -R $(find . -name "Sill.app" -maxdepth 4 | head -1)/Contents/Resources | head -40 || true
+      - name: Pure checks
+        if: always()
+        continue-on-error: true
+        run: Tests/checks/run-all.sh 2>&1 | tee checks.log | tail -80
+      - name: Select Xcode 27.1 for the iOS app
+        if: always()
+        uses: ./.github/actions/select-xcode
+        with:
+          version: '27.1'
+          allow-beta: 'true'
+      - name: Build the iOS app
+        if: always()
+        run: |
+          xcodebuild -project iOSClient/Sill.xcodeproj -scheme Sill \
+            -destination 'generic/platform=iOS Simulator' -configuration Debug \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" CODE_SIGNING_ALLOWED=NO ARCHS=arm64 build 2>&1 | tee ios-build.log | grep -E "error:|\*\* BUILD" | head -100; test ${PIPESTATUS[0]} -eq 0
+      - name: Sync the iOS catalog
+        if: always()
+        run: |
+          find "$RUNNER_TEMP/DerivedData" -name "*.stringsdata" > list.txt; wc -l list.txt
+          tr '\n' '\0' < list.txt | xargs -0 xcrun xcstringstool sync iOSClient/Localizable.xcstrings --stringsdata
+      - name: Screenshots in Japanese (simulator)
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p shots
+          app="$(find "$RUNNER_TEMP/DerivedData" -name Sill.app -path '*iphonesimulator*' | head -1)"
+          dev="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for k,v in d.items() if "iOS" in k for x in v if "iPhone" in x["name"]))')"
+          xcrun simctl boot "$dev"
+          xcrun simctl install "$dev" "$app"
+          xcrun simctl launch "$dev" me.saffer.sill -AppleLanguages "(ja)" -AppleLocale ja_JP || xcrun simctl launch "$dev" "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" -AppleLanguages "(ja)" -AppleLocale ja_JP
+          sleep 12
+          xcrun simctl io "$dev" screenshot shots/iphone-ja.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: strings
+          path: |
+            Packaging/Localizable.xcstrings
+            iOSClient/Localizable.xcstrings
+            mac-build.log
+            ios-build.log
+            checks.log
+            shots/
+  mutants:
+    name: Mutants (${{ matrix.check }})
+    needs: strings
+    if: ${{ always() && !contains(github.event.head_commit.message, 'no mutants') }}
+    runs-on: xcode-27
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        check: [app-icon, clipboard, darken, file-store, files, key-strokes, pen, permission-rows, pinch-routing, pointer-presence, privacy, recording, stream-zoom, tour, update-install, virtual-desktop]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 27
+        uses: ./.github/actions/select-xcode
+        with:
+          version: '27'
+      - name: The check, then its mutants
+        env:
+          CHECK: ${{ matrix.check }}
+        run: Tests/checks/run-all.sh --mutants "$CHECK"
